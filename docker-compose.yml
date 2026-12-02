@@ -1,0 +1,16 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: oficina-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: oficina
+      POSTGRES_PASSWORD: oficina
+      POSTGRES_DB: oficina
+    ports:
+      - "5432:5432"
+    volumes:
+      - oficina_postgres_data:/var/lib/postgresql/data
+
+volumes:
+  oficina_postgres_data:

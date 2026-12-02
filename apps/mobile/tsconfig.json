@@ -1,0 +1,11 @@
+{
+  "extends": "expo/tsconfig.base",
+  "compilerOptions": {
+    "strict": true,
+    // TS 6 liga isso por padrão; com moduleResolution "bundler" (herdado do
+    // expo/tsconfig.base) o import de efeito colateral de './global.css' não
+    // resolve mesmo com `declare module '*.css' {}` em nativewind-env.d.ts —
+    // regressão conhecida do TS 6 com esse moduleResolution, não sinal de erro real.
+    "noUncheckedSideEffectImports": false
+  }
+}

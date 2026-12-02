@@ -1,0 +1,648 @@
+// Fase 1: Identidade & Multi-tenant.
+// Demais entidades do produto estão mapeadas em docs/ARQUITETURA.md e serão
+// adicionadas aqui fase a fase — não modelar especulativamente.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  PROPRIETARIO
+  GESTOR
+  FINANCEIRO
+  COMPRAS
+  VENDAS
+  MECANICO
+  AUXILIAR
+}
+
+model Oficina {
+  id        String   @id @default(uuid())
+  nome      String
+  cnpj      String?  @unique
+  ativo     Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  usuarios      Usuario[]
+  configuracao  OficinaConfiguracao?
+  clientes      Cliente[]
+  veiculos      Veiculo[]
+  ordensServico OrdemServico[]
+  tiposServico  TipoServico[]
+  motivosPausa  MotivoPausa[]
+  fornecedores  Fornecedor[]
+  pecas         Peca[]
+  alertas       Alerta[]
+  auditoriaOcorrencias AuditoriaOcorrencia[]
+
+  @@map("oficinas")
+}
+
+// Config de negócio usada a partir da Fase 4/5 (margens mínimas, tolerâncias
+// de auditoria). Criada agora porque é barata e evita migration extra depois.
+model OficinaConfiguracao {
+  id                          String  @id @default(uuid())
+  oficinaId                   String  @unique @map("oficina_id")
+  margemMinimaPecasPct        Decimal @default(0) @map("margem_minima_pecas_pct") @db.Decimal(5, 2)
+  margemMinimaGeralPct        Decimal @default(0) @map("margem_minima_geral_pct") @db.Decimal(5, 2)
+  toleranciaDesvioHorasPct    Decimal @default(0) @map("tolerancia_desvio_horas_pct") @db.Decimal(5, 2)
+  // Estimativa manual (Gestor configura) de custo/dia de um elevador parado
+  // esperando peça — usada só pra exibir um alerta, não entra na margem real.
+  custoOcupacaoDiariaEstimado Decimal @default(0) @map("custo_ocupacao_diaria_estimado") @db.Decimal(10, 2)
+  // Meta de utilização de horas produtivas do mês (painel do Gestor) — quanto
+  // das horas disponíveis dos mecânicos a oficina pretende vender.
+  metaUtilizacaoHorasPct      Decimal @default(75) @map("meta_utilizacao_horas_pct") @db.Decimal(5, 2)
+  // Meta de faturamento do mês (painel do Gestor, aba Visão geral) — configurada
+  // manualmente pelo Gestor, mesma natureza de metaUtilizacaoHorasPct acima.
+  metaFaturamentoMensal       Decimal @default(0) @map("meta_faturamento_mensal") @db.Decimal(12, 2)
+  // Opt-in explícito por oficina para recursos que enviam dado do cliente final
+  // (áudio, foto, texto da OS) a um provedor externo de IA. Nasce DESLIGADO:
+  // a oficina é a controladora dos dados e precisa autorizar antes.
+  iaAtivada                   Boolean @default(false) @map("ia_ativada")
+
+  oficina Oficina @relation(fields: [oficinaId], references: [id])
+
+  @@map("oficina_configuracoes")
+}
+
+model Usuario {
+  id        String   @id @default(uuid())
+  oficinaId String   @map("oficina_id")
+  nome      String
+  email     String   @unique
+  senhaHash String   @map("senha_hash")
+  role      Role
+  ativo     Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  oficina       Oficina        @relation(fields: [oficinaId], references: [id])
+  refreshTokens RefreshToken[]
+
+  ordensServicoCriadas      OrdemServico[]
+  osMidias                  OSMidia[]
+  osAvariasMarcadas         OSAvaria[]
+  osHistoricoAlteracoes     OSHistorico[]
+  osServicosCriados         OSServico[]
+  atribuicoesMecanico       OSServicoAtribuicao[] @relation("AtribuicaoMecanico")
+  atribuicoesGestor         OSServicoAtribuicao[] @relation("AtribuicaoGestor")
+  apontamentosTempo         ApontamentoTempo[]
+  custosFuncionario         CustoFuncionario[]    @relation("CustoFuncionarioUsuario")
+  custosFuncionarioLancados CustoFuncionario[]    @relation("CustoFuncionarioCriadoPor")
+  osPecasSolicitadas        OSPeca[]              @relation("OSPecaSolicitadaPor")
+  osPecasAplicadas          OSPeca[]              @relation("OSPecaAplicadaPor")
+  diagnosticosComoMecanico  OSDiagnostico[]       @relation("DiagnosticoMecanico")
+  diagnosticosAtribuidos    OSDiagnostico[]       @relation("DiagnosticoAtribuidoPor")
+  osMensagens               OSMensagem[]
+  osMensagensLeituras       OSMensagemLeitura[]
+  auditoriaOcorrenciasResolvidas AuditoriaOcorrencia[]
+
+  @@index([oficinaId])
+  @@map("usuarios")
+}
+
+model RefreshToken {
+  id         String    @id @default(uuid())
+  usuarioId  String    @map("usuario_id")
+  tokenHash  String    @unique @map("token_hash")
+  expiresAt  DateTime  @map("expires_at")
+  revokedAt  DateTime? @map("revoked_at")
+  replacedBy String?   @map("replaced_by")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  usuario Usuario @relation(fields: [usuarioId], references: [id])
+
+  @@index([usuarioId])
+  @@map("refresh_tokens")
+}
+
+// Fase 2a: cadastro de cliente/veículo + wizard de entrada de OS.
+
+enum OrdemServicoStatus {
+  ENTRADA
+  AGUARDANDO_DIAGNOSTICO
+  EM_DIAGNOSTICO
+  ORCAMENTO
+  AGUARDANDO_APROVACAO
+  APROVADO
+  AGUARDANDO_PECAS
+  EM_EXECUCAO
+  EM_TESTE
+  FINALIZADO
+  AGUARDANDO_RETIRADA
+  ENTREGUE
+}
+
+enum OSMidiaTipo {
+  FOTO_ENTRADA
+  VIDEO_ENTRADA
+  AUDIO_RECLAMACAO
+  ASSINATURA_ENTRADA
+  FOTO_AVARIA
+  ASSINATURA_APROVACAO
+  ASSINATURA_CHECKLIST
+}
+
+enum OSAvariaOrigem {
+  CATALOGO
+  MANUAL
+}
+
+model Cliente {
+  id        String   @id @default(uuid())
+  oficinaId String   @map("oficina_id")
+  nome      String
+  cpfCnpj   String?  @map("cpf_cnpj")
+  telefone  String?
+  email     String?
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  oficina       Oficina        @relation(fields: [oficinaId], references: [id])
+  veiculos      Veiculo[]
+  ordensServico OrdemServico[]
+
+  @@index([oficinaId])
+  @@map("clientes")
+}
+
+model Veiculo {
+  id          String   @id @default(uuid())
+  oficinaId   String   @map("oficina_id")
+  clienteId   String   @map("cliente_id")
+  placa       String
+  marca       String?
+  modelo      String?
+  ano         Int?
+  motorizacao String?
+  combustivel String?
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  oficina       Oficina        @relation(fields: [oficinaId], references: [id])
+  cliente       Cliente        @relation(fields: [clienteId], references: [id])
+  ordensServico OrdemServico[]
+
+  @@unique([oficinaId, placa])
+  @@index([clienteId])
+  @@map("veiculos")
+}
+
+model OrdemServico {
+  id          String             @id @default(uuid())
+  oficinaId   String             @map("oficina_id")
+  numero      Int                @default(autoincrement())
+  clienteId   String             @map("cliente_id")
+  veiculoId   String             @map("veiculo_id")
+  status      OrdemServicoStatus @default(ENTRADA)
+  statusDesde DateTime           @default(now()) @map("status_desde")
+
+  kmEntrada          Int?    @map("km_entrada")
+  combustivelEntrada String? @map("combustivel_entrada")
+  reclamacaoCliente  String? @map("reclamacao_cliente") @db.Text
+
+  confirmadaEm DateTime? @map("confirmada_em")
+  criadoPorId  String    @map("criado_por_id")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  oficina   Oficina @relation(fields: [oficinaId], references: [id])
+  cliente   Cliente @relation(fields: [clienteId], references: [id])
+  veiculo   Veiculo @relation(fields: [veiculoId], references: [id])
+  criadoPor Usuario @relation(fields: [criadoPorId], references: [id])
+
+  midias      OSMidia[]
+  avarias     OSAvaria[]
+  historico   OSHistorico[]
+  pecas       OSPeca[]
+  servicos    OSServico[]
+  diagnostico OSDiagnostico?
+  mensagens   OSMensagem[]
+  leiturasMensagens OSMensagemLeitura[]
+  alertas Alerta[]
+  auditoriaOcorrencias AuditoriaOcorrencia[]
+
+  @@unique([oficinaId, numero])
+  @@index([oficinaId, status])
+  @@index([veiculoId])
+  @@map("ordens_servico")
+}
+
+model OSAvaria {
+  id             String         @id @default(uuid())
+  ordemServicoId String         @map("ordem_servico_id")
+  descricao      String
+  origem         OSAvariaOrigem @default(MANUAL)
+  marcada        Boolean        @default(false)
+  marcadaEm      DateTime?      @map("marcada_em")
+  marcadaPorId   String?        @map("marcada_por_id")
+  createdAt      DateTime       @default(now()) @map("created_at")
+
+  ordemServico OrdemServico @relation(fields: [ordemServicoId], references: [id])
+  marcadaPor   Usuario?     @relation(fields: [marcadaPorId], references: [id])
+  midias       OSMidia[]
+
+  @@index([ordemServicoId])
+  @@map("os_avarias")
+}
+
+model OSMidia {
+  id              String      @id @default(uuid())
+  ordemServicoId  String      @map("ordem_servico_id")
+  osAvariaId      String?     @map("os_avaria_id")
+  tipo            OSMidiaTipo
+  slot            String?
+  url             String
+  mimeType        String      @map("mime_type")
+  tamanhoBytes    Int         @map("tamanho_bytes")
+  duracaoSegundos Int?        @map("duracao_segundos")
+  criadoPorId     String      @map("criado_por_id")
+  createdAt       DateTime    @default(now()) @map("created_at")
+
+  ordemServico OrdemServico @relation(fields: [ordemServicoId], references: [id])
+  osAvaria     OSAvaria?    @relation(fields: [osAvariaId], references: [id])
+  criadoPor    Usuario      @relation(fields: [criadoPorId], references: [id])
+
+  @@unique([ordemServicoId, tipo, slot])
+  @@index([ordemServicoId])
+  @@index([osAvariaId])
+  @@map("os_midias")
+}
+
+// Diagnóstico: mecânico atribuído pra avaliar o veículo e dar o parecer —
+// não implica que ele vá executar o reparo depois (isso é OSServicoAtribuicao,
+// criado só na fase de orçamento). 1:1 por OS — reatribuir troca o mecânico
+// e limpa o comentário anterior (não faz sentido manter o parecer de outro).
+model OSDiagnostico {
+  id             String   @id @default(uuid())
+  ordemServicoId String   @unique @map("ordem_servico_id")
+  mecanicoId     String   @map("mecanico_id")
+  comentario     String?  @db.Text
+  atribuidoPorId String   @map("atribuido_por_id")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  ordemServico OrdemServico @relation(fields: [ordemServicoId], references: [id])
+  mecanico     Usuario      @relation("DiagnosticoMecanico", fields: [mecanicoId], references: [id])
+  atribuidoPor Usuario      @relation("DiagnosticoAtribuidoPor", fields: [atribuidoPorId], references: [id])
+
+  @@map("os_diagnosticos")
+}
+
+// Fase 3 (Corte 1): controle de tempo e responsável por serviço.
+
+model OSHistorico {
+  id             String              @id @default(uuid())
+  ordemServicoId String              @map("ordem_servico_id")
+  statusAnterior OrdemServicoStatus? @map("status_anterior")
+  statusNovo     OrdemServicoStatus  @map("status_novo")
+  alteradoPorId  String?             @map("alterado_por_id") // null = automático (apontamento de tempo)
+  observacao     String?             @db.Text
+  criadoEm       DateTime            @default(now()) @map("criado_em")
+
+  ordemServico OrdemServico @relation(fields: [ordemServicoId], references: [id])
+  alteradoPor  Usuario?     @relation(fields: [alteradoPorId], references: [id])
+
+  @@index([ordemServicoId, criadoEm])
+  @@map("os_historico")
+}
+
+enum OSMensagemTipo {
+  TEXTO
+  FOTO
+}
+
+model OSMensagem {
+  id             String         @id @default(uuid())
+  ordemServicoId String         @map("ordem_servico_id")
+  autorId        String         @map("autor_id")
+  tipo           OSMensagemTipo @default(TEXTO)
+  conteudo       String?        @db.Text
+  url            String?
+  mimeType       String?        @map("mime_type")
+  createdAt      DateTime       @default(now()) @map("created_at")
+
+  ordemServico OrdemServico @relation(fields: [ordemServicoId], references: [id])
+  autor        Usuario      @relation(fields: [autorId], references: [id])
+
+  @@index([ordemServicoId, createdAt])
+  @@map("os_mensagens")
+}
+
+/** 1 linha por (OS, usuário) — marca até quando esse usuário já leu o chat. */
+model OSMensagemLeitura {
+  id             String   @id @default(uuid())
+  ordemServicoId String   @map("ordem_servico_id")
+  usuarioId      String   @map("usuario_id")
+  lidaEm         DateTime @map("lida_em")
+
+  ordemServico OrdemServico @relation(fields: [ordemServicoId], references: [id])
+  usuario      Usuario      @relation(fields: [usuarioId], references: [id])
+
+  @@unique([ordemServicoId, usuarioId])
+  @@map("os_mensagens_leitura")
+}
+
+model TipoServico {
+  id                 String   @id @default(uuid())
+  oficinaId          String   @map("oficina_id")
+  nome               String
+  categoria          String?
+  tempoPadraoMinutos Int?     @map("tempo_padrao_minutos")
+  ativo              Boolean  @default(true)
+  createdAt          DateTime @default(now()) @map("created_at")
+
+  oficina    Oficina     @relation(fields: [oficinaId], references: [id])
+  osServicos OSServico[]
+
+  @@unique([oficinaId, nome])
+  @@index([oficinaId])
+  @@map("tipos_servico")
+}
+
+enum OSServicoStatus {
+  PENDENTE
+  EM_ANDAMENTO
+  PAUSADO
+  CONCLUIDO
+}
+
+model OSServico {
+  id                   String          @id @default(uuid())
+  ordemServicoId       String          @map("ordem_servico_id")
+  tipoServicoId        String?         @map("tipo_servico_id")
+  descricao            String
+  tempoPrevistoMinutos Int             @map("tempo_previsto_minutos")
+  valorCobrado         Decimal         @map("valor_cobrado") @db.Decimal(10, 2)
+  status               OSServicoStatus @default(PENDENTE)
+  criadoPorId          String          @map("criado_por_id")
+  createdAt            DateTime        @default(now()) @map("created_at")
+  updatedAt            DateTime        @updatedAt @map("updated_at")
+
+  ordemServico OrdemServico          @relation(fields: [ordemServicoId], references: [id])
+  tipoServico  TipoServico?          @relation(fields: [tipoServicoId], references: [id])
+  criadoPor    Usuario               @relation(fields: [criadoPorId], references: [id])
+  atribuicoes  OSServicoAtribuicao[]
+  apontamentos ApontamentoTempo[]
+
+  @@index([ordemServicoId])
+  @@map("os_servicos")
+}
+
+enum OSServicoPrioridade {
+  BAIXA
+  NORMAL
+  ALTA
+  URGENTE
+}
+
+model OSServicoAtribuicao {
+  id             String              @id @default(uuid())
+  osServicoId    String              @map("os_servico_id")
+  usuarioId      String              @map("usuario_id")
+  atribuidoPorId String              @map("atribuido_por_id")
+  prioridade     OSServicoPrioridade @default(NORMAL)
+  prazo          DateTime?
+  removidoEm     DateTime?           @map("removido_em")
+  createdAt      DateTime            @default(now()) @map("created_at")
+
+  osServico    OSServico @relation(fields: [osServicoId], references: [id])
+  usuario      Usuario   @relation("AtribuicaoMecanico", fields: [usuarioId], references: [id])
+  atribuidoPor Usuario   @relation("AtribuicaoGestor", fields: [atribuidoPorId], references: [id])
+
+  @@index([osServicoId])
+  @@index([usuarioId, removidoEm])
+  @@map("os_servico_atribuicoes")
+}
+
+model MotivoPausa {
+  id        String   @id @default(uuid())
+  oficinaId String   @map("oficina_id")
+  nome      String
+  ativo     Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  oficina      Oficina            @relation(fields: [oficinaId], references: [id])
+  apontamentos ApontamentoTempo[]
+
+  @@unique([oficinaId, nome])
+  @@map("motivos_pausa")
+}
+
+enum ApontamentoTempoTipo {
+  PRODUTIVO
+  PARADO
+}
+
+model ApontamentoTempo {
+  id            String               @id @default(uuid())
+  osServicoId   String               @map("os_servico_id")
+  usuarioId     String               @map("usuario_id")
+  tipo          ApontamentoTempoTipo
+  motivoPausaId String?              @map("motivo_pausa_id")
+  observacao    String?              @db.Text
+  iniciadoEm    DateTime             @map("iniciado_em")
+  finalizadoEm  DateTime?            @map("finalizado_em")
+  createdAt     DateTime             @default(now()) @map("created_at")
+
+  osServico   OSServico    @relation(fields: [osServicoId], references: [id])
+  usuario     Usuario      @relation(fields: [usuarioId], references: [id])
+  motivoPausa MotivoPausa? @relation(fields: [motivoPausaId], references: [id])
+
+  @@index([osServicoId, iniciadoEm])
+  @@index([usuarioId, finalizadoEm])
+  @@map("apontamentos_tempo")
+}
+
+// Fase 4 (Corte 2): custo de mão de obra + peças/compras + margem real.
+
+// Custo por hora de cada mecânico — nunca sai do servidor como valor bruto,
+// só a margem % já calculada. Reajuste nunca dá UPDATE num registro vigente:
+// fecha o atual (vigenciaFim) e cria um novo, preservando o custo histórico
+// correto de serviços já feitos com o valor antigo.
+model CustoFuncionario {
+  id                  String    @id @default(uuid())
+  usuarioId           String    @map("usuario_id")
+  salarioBase         Decimal   @map("salario_base") @db.Decimal(10, 2)
+  encargosPct         Decimal   @map("encargos_pct") @db.Decimal(5, 2)
+  provisaoFeriasPct   Decimal   @map("provisao_ferias_pct") @db.Decimal(5, 2)
+  provisaoDecimoPct   Decimal   @map("provisao_decimo_pct") @db.Decimal(5, 2)
+  beneficiosMensais   Decimal   @map("beneficios_mensais") @db.Decimal(10, 2)
+  outrosCustosMensais Decimal   @default(0) @map("outros_custos_mensais") @db.Decimal(10, 2)
+  horasProdutivasMes  Decimal   @map("horas_produtivas_mes") @db.Decimal(6, 2)
+  vigenciaInicio      DateTime  @map("vigencia_inicio")
+  vigenciaFim         DateTime? @map("vigencia_fim")
+  criadoPorId         String    @map("criado_por_id")
+  createdAt           DateTime  @default(now()) @map("created_at")
+
+  usuario   Usuario @relation("CustoFuncionarioUsuario", fields: [usuarioId], references: [id])
+  criadoPor Usuario @relation("CustoFuncionarioCriadoPor", fields: [criadoPorId], references: [id])
+
+  @@index([usuarioId, vigenciaInicio])
+  @@map("custos_funcionario")
+}
+
+model Fornecedor {
+  id        String  @id @default(uuid())
+  oficinaId String  @map("oficina_id")
+  nome      String
+  contato   String?
+
+  oficina  Oficina         @relation(fields: [oficinaId], references: [id])
+  cotacoes OSPecaCotacao[]
+  ospecas  OSPeca[]
+
+  @@unique([oficinaId, nome])
+  @@map("fornecedores")
+}
+
+// Catálogo opcional — peça pode entrar avulsa em OSPeca sem existir aqui.
+model Peca {
+  id        String  @id @default(uuid())
+  oficinaId String  @map("oficina_id")
+  codigo    String?
+  nome      String
+  marca     String?
+  categoria String?
+
+  oficina Oficina  @relation(fields: [oficinaId], references: [id])
+  osPecas OSPeca[]
+
+  @@unique([oficinaId, codigo])
+  @@map("pecas")
+}
+
+// Uma linha por item de peça de uma OS — atravessa todo o fluxo de compras
+// (solicitada → cotada → comprada → recebida → aplicada) em vez de ter uma
+// tabela por etapa. `cobradoEm` é ortogonal ao status: uma peça "aplicada"
+// sem `cobradoEm` é a peça que já foi usada no carro mas ainda não entrou na
+// fatura do cliente — é isso que a tela de Peças chama de "não cobrada".
+enum OSPecaStatus {
+  SOLICITADA
+  COTADA
+  COMPRADA
+  RECEBIDA
+  APLICADA
+}
+
+model OSPeca {
+  id               String       @id @default(uuid())
+  ordemServicoId   String       @map("ordem_servico_id")
+  pecaId           String?      @map("peca_id")
+  descricaoAvulsa  String?      @map("descricao_avulsa")
+  codigoReferencia String?      @map("codigo_referencia")
+  quantidade       Decimal      @default(1) @db.Decimal(8, 2)
+  status           OSPecaStatus @default(SOLICITADA)
+
+  // Preenchidos ao longo do fluxo (nulos até a etapa correspondente acontecer):
+  fornecedorEscolhidoId String?   @map("fornecedor_escolhido_id")
+  custoUnitario         Decimal?  @map("custo_unitario") @db.Decimal(10, 2)
+  precoVendaUnitario    Decimal?  @map("preco_venda_unitario") @db.Decimal(10, 2)
+  prazoPrometido        DateTime? @map("prazo_prometido")
+  compradoEm            DateTime? @map("comprado_em")
+  recebidoEm            DateTime? @map("recebido_em")
+  aplicadoEm            DateTime? @map("aplicado_em")
+  aplicadoPorId         String?   @map("aplicado_por_id")
+  cobradoEm             DateTime? @map("cobrado_em")
+
+  solicitadoPorId String   @map("solicitado_por_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  ordemServico        OrdemServico    @relation(fields: [ordemServicoId], references: [id])
+  peca                Peca?           @relation(fields: [pecaId], references: [id])
+  fornecedorEscolhido Fornecedor?     @relation(fields: [fornecedorEscolhidoId], references: [id])
+  solicitadoPor       Usuario         @relation("OSPecaSolicitadaPor", fields: [solicitadoPorId], references: [id])
+  aplicadoPor         Usuario?        @relation("OSPecaAplicadaPor", fields: [aplicadoPorId], references: [id])
+  cotacoes            OSPecaCotacao[]
+
+  @@index([ordemServicoId])
+  @@index([status])
+  @@map("os_pecas")
+}
+
+// Um preço de fornecedor cotado pra uma OSPeca — várias por item enquanto em
+// COTADA; "Aprovar compra" escolhe uma e vira o fornecedorEscolhido/custo da OSPeca.
+model OSPecaCotacao {
+  id           String   @id @default(uuid())
+  osPecaId     String   @map("os_peca_id")
+  fornecedorId String   @map("fornecedor_id")
+  preco        Decimal  @db.Decimal(10, 2)
+  prazoHoras   Int?     @map("prazo_horas")
+  criadoEm     DateTime @default(now()) @map("criado_em")
+
+  osPeca     OSPeca     @relation(fields: [osPecaId], references: [id])
+  fornecedor Fornecedor @relation(fields: [fornecedorId], references: [id])
+
+  @@index([osPecaId])
+  @@map("os_peca_cotacoes")
+}
+
+// Fase 5: auditoria automática + alertas — nenhum item depende de IA.
+
+enum AlertaTipo {
+  ENTRADA_VEICULO
+  ENTREGA
+  VEICULO_PARADO
+}
+
+// Notificação persistida só pro que não tem equivalente ao vivo hoje (ver
+// PainelService.buscarResumo pra aprovação pendente/execução atrasada/etc,
+// que já são calculados sem tabela própria).
+model Alerta {
+  id             String     @id @default(uuid())
+  oficinaId      String     @map("oficina_id")
+  tipo           AlertaTipo
+  ordemServicoId String?    @map("ordem_servico_id")
+  mensagem       String
+  criadoEm       DateTime   @default(now()) @map("criado_em")
+  lidoEm         DateTime?  @map("lido_em")
+
+  oficina      Oficina       @relation(fields: [oficinaId], references: [id])
+  ordemServico OrdemServico? @relation(fields: [ordemServicoId], references: [id])
+
+  @@index([oficinaId, lidoEm])
+  @@map("alertas")
+}
+
+enum AuditoriaRegraTipo {
+  PECA_MARGEM_ABAIXO_MINIMO
+  OS_MARGEM_GERAL_ABAIXO_MINIMO
+  DESVIO_HORAS_ACIMA_TOLERANCIA
+}
+
+enum AuditoriaOcorrenciaStatus {
+  PENDENTE
+  RESOLVIDA
+}
+
+// Registro permanente de violação de regra financeira, com workflow de
+// resolução — diferente de Alerta (nudge operacional) e da linha do tempo de
+// OSAuditoriaScreen (histórico de eventos, sem julgamento de regra).
+model AuditoriaOcorrencia {
+  id             String                    @id @default(uuid())
+  oficinaId      String                    @map("oficina_id")
+  ordemServicoId String                    @map("ordem_servico_id")
+  tipo           AuditoriaRegraTipo
+  descricao      String
+  impactoValor   Decimal?                  @map("impacto_valor") @db.Decimal(10, 2)
+  status         AuditoriaOcorrenciaStatus @default(PENDENTE)
+  resolvidoPorId String?                   @map("resolvido_por_id")
+  resolvidoEm    DateTime?                 @map("resolvido_em")
+  criadoEm       DateTime                  @default(now()) @map("criado_em")
+
+  oficina      Oficina      @relation(fields: [oficinaId], references: [id])
+  ordemServico OrdemServico @relation(fields: [ordemServicoId], references: [id])
+  resolvidoPor Usuario?     @relation(fields: [resolvidoPorId], references: [id])
+
+  @@index([oficinaId, status])
+  @@index([ordemServicoId])
+  @@map("auditoria_ocorrencias")
+}
